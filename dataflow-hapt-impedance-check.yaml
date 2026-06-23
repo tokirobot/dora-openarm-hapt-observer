@@ -1,0 +1,129 @@
+# Copyright 2026 Enactic, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Pipeline sanity check — no real hardware (robot or cameras) required.
+#
+# Replaces vr_impedance_node and cameras with dummy Python nodes that emit
+# the same Arrow struct format, so the full inference chain can be tested:
+#
+#   dummy_arm ×2 + dummy_camera ×3
+#     → dora-openarm-hapt-observer
+#     → dora-openarm-docker-policy-server  (real Docker container)
+#     → dora-openarm-actions-executor --cartesian
+#     → arm_*_pose_action  (dropped — no real arm)
+#
+# Prerequisites:
+#   1. Build Docker image:
+#        cd ~/workdir/diffusion_policy
+#        docker build -f Dockerfile.inference -t openarm-diffusion-policy:latest .
+#   2. Place checkpoint:
+#        /hdd_data/diffusion_ckpt/latest.ckpt
+#
+# Run (from dora-openarm-inference/):
+#   dora build dataflow-hapt-impedance-check.yaml --uv
+#   dora run  dataflow-hapt-impedance-check.yaml --uv
+
+nodes:
+  # ── Dummy arm nodes (same struct<pose[7], hand[1], wrench[6]> as vr_impedance_node) ──
+  - id: dummy-arm-right
+    path: python
+    args: nodes/dummy_arm.py right
+    inputs:
+      tick: dora/timer/millis/100
+    outputs:
+      - arm_right_observation
+
+  - id: dummy-arm-left
+    path: python
+    args: nodes/dummy_arm.py left
+    inputs:
+      tick: dora/timer/millis/100
+    outputs:
+      - arm_left_observation
+
+  # ── Dummy cameras (black 600×960 JPEG, same format as opencv-video-capture) ───
+  - id: dummy-camera-wrist-right
+    path: python
+    args: nodes/dummy_camera.py
+    inputs:
+      tick: dora/timer/millis/33
+    outputs:
+      - image
+
+  - id: dummy-camera-wrist-left
+    path: python
+    args: nodes/dummy_camera.py
+    inputs:
+      tick: dora/timer/millis/33
+    outputs:
+      - image
+
+  - id: dummy-camera-head
+    path: python
+    args: nodes/dummy_camera.py
+    inputs:
+      tick: dora/timer/millis/33
+    outputs:
+      - image
+
+  # ── Observer ──────────────────────────────────────────────────────────────────
+  - id: observer
+    build: pip install -e nodes/dora-openarm-hapt-observer
+    path: dora-openarm-hapt-observer
+    inputs:
+      tick: dora/timer/millis/100
+      arm_right: dummy-arm-right/arm_right_observation
+      arm_left:  dummy-arm-left/arm_left_observation
+      camera_wrist_right: dummy-camera-wrist-right/image
+      camera_wrist_left:  dummy-camera-wrist-left/image
+      camera_head:        dummy-camera-head/image
+    outputs:
+      - observation
+
+  # ── Policy server ─────────────────────────────────────────────────────────────
+  # Checkpoint: mount one of the two available runs as /ckpt inside the container.
+  #   run1 (base):   2026.06.21/22.10.20_train_diffusion_unet_image_openarm_fuse
+  #   run2 (resnet): 2026.06.21/23.24.47_train_diffusion_unet_image_resnet_pt_rel_w_latancy_openarm_fuse
+  # policy_server_diffusion.py is bind-mounted so edits take effect without a rebuild.
+  #
+  # TensorRT toggle:
+  #   no TRT  → IMAGE: openarm-diffusion-policy:latest  + USE_TENSORRT=0  (~230ms)
+  #   with TRT→ IMAGE: openarm-diffusion-policy:trt     + USE_TENSORRT=1  (~165ms, first call ~15s warmup)
+  - id: policy-server
+    build: pip install -e nodes/dora-openarm-docker-policy-server
+    path: dora-openarm-docker-policy-server
+    env:
+      IMAGE: openarm-diffusion-policy:trt   # :latest (no TRT) or :trt (TRT, ~30% faster)
+    args: >-
+      --volume=/home/hilab/workdir/diffusion_policy/data/outputs/2026.06.21/22.10.20_train_diffusion_unet_image_openarm_fuse/checkpoints:/ckpt:ro
+      --volume=/home/hilab/workdir/diffusion_policy/policy_server_diffusion.py:/project/policy_server_diffusion.py:ro
+      --env=USE_TENSORRT=1
+      --env=NUM_INFERENCE_STEPS=8
+    inputs:
+      observation:
+        source: observer/observation
+        queue_size: 1   # drop stale frames; inference runs at its own pace
+    outputs:
+      - actions
+
+  # ── Actions executor ──────────────────────────────────────────────────────────
+  - id: actions-executor
+    build: pip install -e nodes/dora-openarm-actions-executor
+    path: dora-openarm-actions-executor
+    args: "--upsample --cartesian --blend-steps 1"
+    inputs:
+      actions: policy-server/actions
+    outputs:
+      - arm_right_pose_action
+      - arm_left_pose_action
