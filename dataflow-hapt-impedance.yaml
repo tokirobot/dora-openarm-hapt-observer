@@ -1,0 +1,167 @@
+# Copyright 2026 Enactic, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Diffusion Policy inference on real OpenArm hardware (Cartesian impedance).
+#
+# Topology:
+#   cameras + vr_impedance_node (Cartesian obs)
+#     → dora-openarm-hapt-observer      (position 16D + cameras → StructArray)
+#     → dora-openarm-docker-policy-server (Unix socket → Docker container)
+#     → dora-openarm-actions-executor --cartesian (lerp + SLERP upsample 10→250 Hz)
+#     → vr_impedance_node (inference mode, absolute Cartesian target)
+#
+# Prerequisites:
+#   1. Build vr_impedance_node:
+#        cd ~/workdir/openarm_fuse_hapt && cmake --build build --target vr_impedance_node
+#   2. Build Docker image:
+#        cd ~/workdir/diffusion_policy
+#        docker build -f Dockerfile.inference -t openarm-diffusion-policy:latest .
+#   3. Place checkpoint:
+#        /hdd_data/diffusion_ckpt/latest.ckpt
+#   4. Daily RT setup:
+#        openarm-can-cli can_configure -d 8000000 --dsp 0.6 --sp 0.75 --rm 10
+#        sudo ~/workdir/openarm_fuse_hapt/setup/setup_realtime.sh
+#
+# Run (from dora-openarm-inference/):
+#   dora build dataflow-hapt-impedance.yaml --uv
+#   dora run  dataflow-hapt-impedance.yaml --uv
+
+nodes:
+  # ── Quittable 30 Hz tick ─────────────────────────────────────────────────────
+  - id: quittable-tick-observer
+    build: pip install -e nodes/dora-openarm-quitter
+    path: dora-openarm-quitter
+    inputs:
+      tick: dora/timer/millis/100
+    outputs:
+      - tick
+
+  # ── Camera nodes ─────────────────────────────────────────────────────────────
+  - id: camera-wrist-right
+    build: pip install opencv-video-capture
+    path: opencv-video-capture
+    env:
+      CAPTURE_PATH: "/dev/camera_wrist_right"
+      ENCODING: "jpeg"
+      IMAGE_HEIGHT: 600
+      IMAGE_WIDTH: 960
+      JPEG_QUALITY: 90
+    inputs:
+      tick: quittable-tick-observer/tick
+    outputs:
+      - image
+
+  - id: camera-wrist-left
+    build: pip install opencv-video-capture
+    path: opencv-video-capture
+    env:
+      CAPTURE_PATH: "/dev/camera_wrist_left"
+      ENCODING: "jpeg"
+      IMAGE_HEIGHT: 600
+      IMAGE_WIDTH: 960
+      JPEG_QUALITY: 90
+    inputs:
+      tick: quittable-tick-observer/tick
+    outputs:
+      - image
+
+  - id: camera-head
+    build: pip install opencv-video-capture
+    path: opencv-video-capture
+    env:
+      CAPTURE_PATH: "/dev/camera_head"
+      ENCODING: "jpeg"
+      IMAGE_HEIGHT: 600
+      IMAGE_WIDTH: 960
+      JPEG_QUALITY: 90
+    inputs:
+      tick: quittable-tick-observer/tick
+    outputs:
+      - image
+
+  # ── Arm nodes: inference mode (accept absolute Cartesian target from policy) ─
+  - id: right_arm_node
+    build: cmake --build /home/hilab/workdir/openarm_fuse_hapt/build --target vr_impedance_node
+    path: /home/hilab/workdir/openarm_fuse_hapt/build/vr_impedance_node
+    args: "right inference"
+    inputs:
+      tick: quittable-tick-observer/tick
+      arm_right_pose_action:
+        source: actions-executor/arm_right_pose_action
+        queue_size: 1
+    outputs:
+      - arm_right_observation
+      - arm_right_action
+      - arm_right_status
+
+  - id: left_arm_node
+    build: cmake --build /home/hilab/workdir/openarm_fuse_hapt/build --target vr_impedance_node
+    path: /home/hilab/workdir/openarm_fuse_hapt/build/vr_impedance_node
+    args: "left inference"
+    inputs:
+      tick: quittable-tick-observer/tick
+      arm_left_pose_action:
+        source: actions-executor/arm_left_pose_action
+        queue_size: 1
+    outputs:
+      - arm_left_observation
+      - arm_left_action
+      - arm_left_status
+
+  # ── Observer: Cartesian arm struct + cameras → position(16D) + images ─────────
+  - id: observer
+    build: pip install -e nodes/dora-openarm-hapt-observer
+    path: dora-openarm-hapt-observer
+    inputs:
+      tick: quittable-tick-observer/tick
+      arm_right: right_arm_node/arm_right_observation
+      arm_left:  left_arm_node/arm_left_observation
+      camera_wrist_right: camera-wrist-right/image
+      camera_wrist_left:  camera-wrist-left/image
+      camera_head:        camera-head/image
+    outputs:
+      - observation
+
+  # ── Policy server: Docker-based Diffusion Policy ──────────────────────────────
+  # Checkpoint mounted at /ckpt inside container (CKPT_PATH=/ckpt/latest.ckpt).
+  #   no TRT  → IMAGE: openarm-diffusion-policy:latest  + USE_TENSORRT=0  (~230ms)
+  #   with TRT→ IMAGE: openarm-diffusion-policy:trt     + USE_TENSORRT=1  (~165ms, first call ~15s warmup)
+  - id: policy-server
+    build: pip install -e nodes/dora-openarm-docker-policy-server
+    path: dora-openarm-docker-policy-server
+    env:
+      IMAGE: openarm-diffusion-policy:latest
+    args: >-
+      --volume=/hdd_data/diffusion_ckpt:/ckpt:ro
+      --volume=/home/hilab/workdir/diffusion_policy/data/outputs:/home/hilab/workdir/diffusion_policy/data/outputs:ro
+      --env=USE_TENSORRT=0
+      --env=NUM_INFERENCE_STEPS=8
+      --env=DELTA_REF=prev_action
+    inputs:
+      observation:
+        source: observer/observation
+        queue_size: 1   # drop stale frames; inference runs at its own pace
+    outputs:
+      - actions   # JSON: {interval, cutoff_hz, positions: [[16D], ...]}
+
+  # ── Actions executor: lerp(xyz/grip) + SLERP(quat), 30→250 Hz ────────────────
+  - id: actions-executor
+    build: pip install -e nodes/dora-openarm-actions-executor
+    path: dora-openarm-actions-executor
+    args: "--upsample --cartesian --blend-steps 1"
+    inputs:
+      actions: policy-server/actions
+    outputs:
+      - arm_right_pose_action   # → right_arm_node (float32[8]: xyz+qxyzw+gripper)
+      - arm_left_pose_action    # → left_arm_node
